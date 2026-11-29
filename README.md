@@ -115,6 +115,7 @@ A cheat sheet — **"How to use the reader"** — opens the first time you open 
 | Key | Action |
 | --- | --- |
 | `←` / `→` | Previous / next page |
+| `g` | Jump to chapter (searchable, with chapter-number grids) |
 | `t` | Table of contents |
 | `h` | Highlights & annotations pane |
 | `b` | Create or remove a bookmark |
@@ -122,7 +123,7 @@ A cheat sheet — **"How to use the reader"** — opens the first time you open 
 | `1`–`5` | Gloss mode (while text is selected) |
 | `Esc` | Close a panel, or dismiss the Gloss toolbar |
 
-On mobile, tap the left or right edge to turn the page and the middle to reveal the controls.
+On mobile, tap the left or right edge to turn the page and the middle to reveal the controls. To jump to a chapter, tap the middle and then the chapter pill at the bottom (or the title at the top on a phone): it opens a full-screen list you can filter ("psalm 119", "john 3"), with a number grid for books that have many chapters.
 
 ## Requirements & disclosures
 

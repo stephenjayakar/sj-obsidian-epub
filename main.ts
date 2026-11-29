@@ -90,6 +90,10 @@ import {
 	type PaneTab,
 } from "./highlights-pane";
 import { PdfGlossManager } from "./pdf-gloss";
+import { ChapterJumperModal, shortChapterLabel, buildIndex as buildTocIndex, type FlatEntry as FlatTocEntry } from "./chapter-jumper";
+
+/** Spine href → index, per book; weak so a released book takes it along. */
+const spinePosCache = new WeakMap<EpubBook["spine"], Map<string, number>>();
 // Bundled 3C typefaces (OFL/Apache). Imported as base64 data URLs (see
 // esbuild.config.mjs `dataurl` loader) so they ship inside main.js and render
 // for BRAT testers, whose vaults never receive the loose fonts/ folder.
@@ -443,6 +447,7 @@ function helpGroups(touch: boolean): { heading: string; rows: HelpRow[] }[] {
 			heading: "Reading",
 			rows: touch
 				? [
+					{ icon: "list", desc: "Jump to chapter (bottom pill, or tap the title)" },
 					{ icon: "table-of-contents", desc: "Table Of Contents" },
 					{ icon: "tmr-icon-book-search", desc: "Search in book" },
 					{ icon: BOOKMARK_MODE.icon, desc: "Bookmark Current Page" },
@@ -450,6 +455,7 @@ function helpGroups(touch: boolean): { heading: string; rows: HelpRow[] }[] {
 				]
 				: [
 					{ key: "← / →", desc: "Previous / Next Page" },
+					{ key: "g", desc: "Jump to chapter" },
 					{ key: "t", desc: "Table Of Contents" },
 					{ key: "h", desc: "Highlights & Annotations" },
 					{ key: "b", desc: "Create or Remove Bookmark" },
@@ -761,6 +767,8 @@ export class ReaderView extends ItemView {
 	 *  desktop in effect (the plate is `display: none` there), but built
 	 *  unconditionally so there's no platform branch in renderShell. */
 	private toolbarChapterEl: HTMLElement | null = null;
+	private jumpLabelEl: HTMLElement | null = null;
+	private chapterJumper: ChapterJumperModal | null = null;
 	private toolbarBookEl: HTMLElement | null = null;
 	private progressBarEl: HTMLElement | null = null;
 	private progressTipEl: HTMLElement | null = null;
@@ -1139,6 +1147,9 @@ export class ReaderView extends ItemView {
 		// commands — those live in `addReaderCommands`.
 		this.registerDomEvent(document, "keydown", (e: KeyboardEvent) => {
 			if (this.app.workspace.getActiveViewOfType(ReaderView) !== this) return;
+			// The chapter jumper is a modal over the reader: arrows and letters
+			// belong to it, not to the page behind.
+			if (this.chapterJumper?.isOpen) return;
 			// While a text field (gloss input, note editor, chat box, search…) has
 			// focus, keystrokes belong to it: navigation and shortcuts yield.
 			const typing = isTextInputFocused();
@@ -1158,6 +1169,11 @@ export class ReaderView extends ItemView {
 			}
 			if (!typing && e.key === "ArrowRight") void this.advance();
 			if (!typing && e.key === "ArrowLeft") void this.retreat();
+			if (!typing && e.key === "g" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				e.preventDefault();
+				this.openChapterJumper();
+				return;
+			}
 			if (!typing && (e.key === "t" || e.key === "h" || e.key === "s" || e.key === "b" || e.key === "j")
 				&& !e.ctrlKey && !e.metaKey && !e.altKey) {
 				// preventDefault matters for `s`: the toggle focuses the search
@@ -1242,6 +1258,8 @@ export class ReaderView extends ItemView {
 		if (this.escScopePushed && this.escScope) this.app.keymap.popScope(this.escScope);
 		this.escScopePushed = false;
 		this.escScope = null;
+		this.chapterJumper?.close();
+		this.chapterJumper = null;
 		this.pane.abortActiveStream();
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
@@ -1501,6 +1519,26 @@ export class ReaderView extends ItemView {
 		const toolbarTitle = toolbar.createDiv({ cls: "tmr-toolbar-title" });
 		this.toolbarChapterEl = toolbarTitle.createSpan({ cls: "tmr-toolbar-chapter" });
 		this.toolbarBookEl = toolbarTitle.createSpan({ cls: "tmr-toolbar-book" });
+		// The phone's title pill is the most obvious "where am I" on screen, so
+		// it's also a way into the chapter jumper (live only with the chrome up;
+		// see `.tmr-toolbar-title` in the phone block).
+		this.registerDomEvent(toolbarTitle, "click", (e) => {
+			e.stopPropagation();
+			this.openChapterJumper();
+		});
+
+		// Chapter jumper: a pill at the bottom, where a thumb already is, that
+		// names the current chapter and opens the full-screen chapter list.
+		// Same reveal family as the corner toggles (tap / hover).
+		const jumpBtn = root.createEl("button", { cls: "tmr-jump-btn" });
+		const jumpIcon = jumpBtn.createSpan({ cls: "tmr-jump-btn-icon" });
+		setIcon(jumpIcon, "list");
+		this.jumpLabelEl = jumpBtn.createSpan({ cls: "tmr-jump-btn-label", text: "Chapters" });
+		jumpBtn.ariaLabel = "Jump to chapter";
+		this.registerDomEvent(jumpBtn, "click", (e) => {
+			e.stopPropagation();
+			this.openChapterJumper();
+		});
 
 		const tocToggle = root.createEl("button", { cls: "tmr-toc-toggle" });
 		setIcon(tocToggle, "table-of-contents");
@@ -3818,14 +3856,9 @@ export class ReaderView extends ItemView {
 		}
 	}
 
-	private updateTocActive(): void {
-		if (!this.book) return;
-		const currentHref = this.book.spine[this.spineIndex]?.href;
-		if (!currentHref) return;
-		const allItems = Array.from(this.contentEl.querySelectorAll<HTMLElement>(".tmr-toc-item"));
-		allItems.forEach((el) => el.removeClass("tmr-toc-active"));
-
-		// Find the deepest ToC anchor at or before the current spread.
+	/** Href of the deepest ToC anchor at or before the current spread, when it
+	 *  lies in the spine document on screen. */
+	private activeTocAnchorHref(currentHref: string): string | null {
 		let activeSubHref: string | null = null;
 		for (let i = this.tocAnchorPageMap.length - 1; i >= 0; i--) {
 			if (this.tocAnchorPageMap[i].spreadOffset <= this.currentSpread) {
@@ -3833,8 +3866,73 @@ export class ReaderView extends ItemView {
 				break;
 			}
 		}
-		// Discard map hit if it belongs to a different spine doc than what's visible.
 		if (activeSubHref && activeSubHref.split("#")[0] !== currentHref) activeSubHref = null;
+		return activeSubHref;
+	}
+
+	/** Root → current ToC entry for the page on screen: the anchored entry
+	 *  when one is on or before this page, else the first entry in this spine
+	 *  document, else the last entry before it. Empty with no ToC. */
+	private activeTocPath(): EpubTocItem[] {
+		const book = this.book;
+		if (!book) return [];
+		const currentHref = book.spine[this.spineIndex]?.href;
+		if (!currentHref) return [];
+		const sub = this.activeTocAnchorHref(currentHref);
+		// Flat, cached per book (shared with the jumper's search), so a page
+		// turn walks an array and allocates only the one path it returns.
+		const index = buildTocIndex(book.toc);
+		let spinePos = spinePosCache.get(book.spine);
+		if (!spinePos) {
+			spinePos = new Map<string, number>();
+			book.spine.forEach((s, i) => spinePos!.set(s.href, i));
+			spinePosCache.set(book.spine, spinePos);
+		}
+		let exact: FlatTocEntry | null = null;
+		let firstInDoc: FlatTocEntry | null = null;
+		let lastBefore: FlatTocEntry | null = null;
+		for (const entry of index) {
+			if (sub && entry.item.href === sub) { exact = entry; break; }
+			if (!firstInDoc && entry.file === currentHref) firstInDoc = entry;
+			const pos = spinePos.get(entry.file);
+			if (pos !== undefined && pos <= this.spineIndex) lastBefore = entry;
+		}
+		const hit = exact ?? firstInDoc ?? lastBefore;
+		return hit ? [...hit.ancestors, hit.item] : [];
+	}
+
+	private updateJumpLabel(): void {
+		if (!this.jumpLabelEl) return;
+		const label = shortChapterLabel(this.activeTocPath()) || "Chapters";
+		if (this.jumpLabelEl.textContent !== label) this.jumpLabelEl.setText(label);
+	}
+
+	/** Open the full-screen chapter list. Closes the ToC panel and book
+	 *  search first so only one navigation surface is ever up. */
+	openChapterJumper(): void {
+		if (!this.book || this.chapterJumper?.isOpen) return;
+		if (this.tocOpen) this.toggleToc();
+		if (this.searchOpen) this.toggleBookSearch(false);
+		const modal = new ChapterJumperModal(this.app, {
+			bookTitle: this.book.title,
+			toc: this.book.toc,
+			activePath: this.activeTocPath(),
+			onJump: (href) => void this.navigateToTocHref(href),
+		});
+		this.chapterJumper = modal;
+		modal.open();
+	}
+
+	private updateTocActive(): void {
+		if (!this.book) return;
+		const currentHref = this.book.spine[this.spineIndex]?.href;
+		if (!currentHref) return;
+		this.updateJumpLabel();
+		const allItems = Array.from(this.contentEl.querySelectorAll<HTMLElement>(".tmr-toc-item"));
+		allItems.forEach((el) => el.removeClass("tmr-toc-active"));
+
+		// Find the deepest ToC anchor at or before the current spread.
+		const activeSubHref = this.activeTocAnchorHref(currentHref);
 
 		let subActivated = false;
 		let level0Activated = false;
@@ -5480,7 +5578,7 @@ export class ReaderView extends ItemView {
 		if (this.searchOpen || this.glossSurface.inputOpen) return;
 		if (this.referenceTapEl) return;
 		const target = e.target as Element | null;
-		if (target?.closest("button, a[href], input, textarea, .tmr-footer, .tmr-toc, .tmr-highlights-panel, .tmr-search-results")) return;
+		if (target?.closest("button, a[href], input, textarea, .tmr-footer, .tmr-toc, .tmr-highlights-panel, .tmr-search-results, .tmr-toolbar-title")) return;
 		// A tap that ends a selection belongs to the gloss grammar — the GlossBar
 		// is opening over it and a page turn would yank the text out from under.
 		const sel = window.getSelection();
@@ -5975,6 +6073,17 @@ export default class ThirdMindReader extends Plugin {
 				const v = this.activeReaderView();
 				if (!v) return false;
 				if (!checking) void v.openCompanionDoc();
+				return true;
+			},
+		});
+		this.addCommand({
+			// No default hotkey: `g` opens it from inside the reader.
+			id: "jump-to-chapter",
+			name: "Jump to chapter",
+			checkCallback: (checking) => {
+				const v = this.activeReaderView();
+				if (!v) return false;
+				if (!checking) v.openChapterJumper();
 				return true;
 			},
 		});

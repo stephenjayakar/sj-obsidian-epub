@@ -6119,3 +6119,384 @@ body.is-mobile .tmr-root.tmr-library {
    ~33px of the phone's vertical budget for a gesture we may not ship, and an
    overlay pseudo-element would sit on top of the segment children. Revisit
    with the pointer-event scrub work. */
+
+/* ── Chapter jumper ─────────────────────────────────────────────────────────
+   The pill that opens it (`.tmr-jump-btn`) and the sheet itself
+   (`.modal.tmr-jumper`, chapter-jumper.ts).
+
+   The pill joins the chrome reveal family: invisible and untappable until the
+   chrome is summoned (tap on touch, hover on a pointer). Where it sits depends
+   on what the thumb and the text allow:
+   - desktop: top centre, in the gutter the spread already keeps clear for the
+     corner buttons, since hover reveals chrome whenever the mouse is over the
+     page and a bottom pill would sit on the last line the whole time;
+   - iPad: bottom centre, over the footer — chrome on touch is transient;
+   - phone: just above Obsidian's navbar, where the thumb already is. */
+.tmr-root .tmr-jump-btn {
+	position: absolute;
+	top: var(--tmr-chrome-inset);
+	left: 50%;
+	transform: translateX(-50%);
+	z-index: 25;
+	display: flex;
+	align-items: center;
+	gap: 0.4rem;
+	max-width: min(260px, calc(100% - 2 * (var(--tmr-chrome-inset) + 2 * var(--tmr-chrome-btn) + 1rem)));
+	height: var(--tmr-chrome-btn);
+	padding: 0 0.8rem !important;
+	box-sizing: border-box;
+	border-radius: 999px !important;
+	border: 1px solid var(--background-modifier-border) !important;
+	background: var(--background-primary) !important;
+	box-shadow: var(--shadow-s) !important;
+	color: var(--text-normal);
+	font-size: 0.8125rem;
+	cursor: pointer;
+	opacity: 0;
+	transition: opacity 200ms ease, background 150ms ease;
+	--icon-size: 1rem;
+}
+
+.tmr-root .tmr-jump-btn:hover {
+	background: var(--background-modifier-hover) !important;
+}
+
+.tmr-jump-btn-icon {
+	display: flex;
+	flex-shrink: 0;
+	color: var(--text-muted);
+}
+
+.tmr-jump-btn-label {
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.tmr-root.tmr-chrome-visible .tmr-jump-btn,
+.tmr-root .tmr-jump-btn:focus-visible {
+	opacity: 1;
+}
+
+@media (hover: hover) {
+	.tmr-root:hover .tmr-jump-btn {
+		opacity: 1;
+	}
+}
+
+@media (hover: none) {
+	.tmr-root:not(.tmr-chrome-visible) .tmr-jump-btn {
+		pointer-events: none;
+	}
+}
+
+/* One navigation surface at a time: an open pane or book search owns the
+   screen (and on desktop the search bar grows towards the pill). */
+.tmr-root.tmr-pane-open .tmr-jump-btn,
+.tmr-root.tmr-search-open .tmr-jump-btn {
+	opacity: 0 !important;
+	pointer-events: none;
+}
+
+body.is-mobile .tmr-root .tmr-jump-btn {
+	top: auto;
+	bottom: calc(var(--safe-area-inset-bottom, 0px) + 2.75rem);
+	height: 44px;
+	padding: 0 1.1rem !important;
+	font-size: 0.9375rem;
+	max-width: min(320px, calc(100% - 2rem));
+	--icon-size: 1.125rem;
+}
+
+@media (max-width: 550px) {
+	/* Above the navbar's measured top edge (`--tmr-nav-t`, see
+	   ReaderView.layoutMobileProgress), so it tracks floating vs docked nav. */
+	body.is-mobile .tmr-root.tmr-navbar-tracked .tmr-jump-btn {
+		top: calc(var(--tmr-nav-t) - 44px - 0.75rem);
+		bottom: auto;
+	}
+
+	/* The title pill names the chapter; with the chrome up it's also a way
+	   into the jumper. The toolbar itself stays `pointer-events: none`. */
+	.tmr-root.tmr-chrome-visible .tmr-toolbar-title {
+		pointer-events: auto;
+		cursor: pointer;
+	}
+
+	.tmr-root.tmr-pane-open .tmr-toolbar-title,
+	.tmr-root.tmr-search-open .tmr-toolbar-title {
+		pointer-events: none;
+	}
+}
+
+/* The sheet. Obsidian theme tokens throughout so it follows the vault's
+   theme like any other modal. */
+.modal.tmr-jumper {
+	width: min(560px, 92vw);
+	height: min(82vh, 780px);
+	max-height: var(--modal-max-height, 90vh);
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+}
+
+/* The sheet draws its own header and close button. (Obsidian 1.15 adds a
+   floating `.modal-header-button` close on top of `.modal-close-button`.) */
+.modal.tmr-jumper .modal-close-button,
+.modal.tmr-jumper .modal-header,
+.modal.tmr-jumper .modal-header-button {
+	display: none;
+}
+
+.modal.tmr-jumper .modal-content {
+	flex: 1;
+	min-height: 0;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+}
+
+/* Phone: a bottom sheet nearly the height of the screen, rising from where
+   the pill was tapped. */
+.is-phone .modal-container.tmr-jumper-container {
+	align-items: flex-end;
+}
+
+.is-phone .modal.tmr-jumper {
+	width: 100vw;
+	max-width: 100vw;
+	height: calc(100vh - var(--safe-area-inset-top, 0px) - 1.5rem);
+	max-height: none;
+	margin-top: auto;
+	border-radius: 16px 16px 0 0;
+	border-bottom: none;
+}
+
+.tmr-jumper-header {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	padding: 0.9rem 0.75rem 0.4rem 1.1rem;
+	flex-shrink: 0;
+}
+
+.tmr-jumper-titles {
+	flex: 1;
+	min-width: 0;
+}
+
+.tmr-jumper-title {
+	font-size: 1.15rem;
+	font-weight: 600;
+	color: var(--text-normal);
+}
+
+.tmr-jumper-subtitle {
+	font-size: 0.8125rem;
+	color: var(--text-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* (0,3,1)+ on every button: Obsidian's tablet rule
+   `.is-tablet button:not(.clickable-icon)` pads all buttons 20px a side. */
+.modal.tmr-jumper button.tmr-jumper-close {
+	flex-shrink: 0;
+	width: 44px;
+	height: 44px;
+	padding: 0;
+	border-radius: 999px;
+	background: var(--background-modifier-hover);
+	box-shadow: none;
+	color: var(--text-muted);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.tmr-jumper-search {
+	position: relative;
+	margin: 0.35rem 0.9rem 0.6rem;
+	flex-shrink: 0;
+}
+
+.tmr-jumper-search-icon {
+	position: absolute;
+	left: 0.75rem;
+	top: 50%;
+	transform: translateY(-50%);
+	display: flex;
+	color: var(--text-faint);
+	pointer-events: none;
+	--icon-size: 1rem;
+}
+
+/* 16px text: iOS zooms the page into any smaller focused field. */
+.modal.tmr-jumper input.tmr-jumper-input {
+	width: 100%;
+	height: 44px;
+	padding: 0 2.6rem 0 2.3rem;
+	font-size: 16px;
+	border-radius: 10px;
+	background: var(--background-modifier-form-field);
+}
+
+.modal.tmr-jumper input.tmr-jumper-input::-webkit-search-cancel-button {
+	display: none;
+}
+
+.modal.tmr-jumper button.tmr-jumper-clear {
+	position: absolute;
+	right: 0;
+	top: 0;
+	width: 44px;
+	height: 44px;
+	padding: 0;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-faint);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.tmr-jumper-list {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	-webkit-overflow-scrolling: touch;
+	padding: 0 0.5rem calc(1rem + var(--safe-area-inset-bottom, 0px));
+	border-top: 1px solid var(--background-modifier-border);
+}
+
+.tmr-jumper-empty {
+	padding: 1.5rem 1rem;
+	color: var(--text-muted);
+	text-align: center;
+}
+
+.modal.tmr-jumper button.tmr-jumper-row,
+.modal.tmr-jumper button.tmr-jumper-start {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	width: 100%;
+	min-height: 48px;
+	height: auto;
+	padding: 0.55rem 0.75rem 0.55rem calc(0.75rem + var(--tmr-jumper-depth, 0) * 1.1rem);
+	margin: 1px 0;
+	border-radius: 10px;
+	background: transparent;
+	box-shadow: none;
+	border: none;
+	color: var(--text-normal);
+	font-size: 1rem;
+	font-weight: 400;
+	text-align: left;
+	white-space: normal;
+	cursor: pointer;
+}
+
+/* Hover only where there's a pointer — touch latches :hover on the last
+   tapped row, which then reads as a second highlight. */
+@media (hover: hover) {
+	.modal.tmr-jumper button.tmr-jumper-row:hover,
+	.modal.tmr-jumper button.tmr-jumper-start:hover,
+	.modal.tmr-jumper button.tmr-jumper-cell:hover {
+		background: var(--background-modifier-hover);
+	}
+}
+
+.modal.tmr-jumper button.tmr-jumper-row:active,
+.modal.tmr-jumper button.tmr-jumper-start:active,
+.modal.tmr-jumper button.tmr-jumper-cell:active {
+	background: var(--background-modifier-active-hover, var(--background-modifier-hover));
+}
+
+.modal.tmr-jumper button.tmr-jumper-start {
+	color: var(--text-accent);
+	font-size: 0.9375rem;
+}
+
+.tmr-jumper-row-text {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	line-height: 1.3;
+}
+
+.tmr-jumper-crumb {
+	font-size: 0.75rem;
+	color: var(--text-muted);
+}
+
+.tmr-jumper-count {
+	flex-shrink: 0;
+	font-size: 0.8125rem;
+	color: var(--text-faint);
+	font-variant-numeric: tabular-nums;
+}
+
+.tmr-jumper-chevron {
+	flex-shrink: 0;
+	display: flex;
+	color: var(--text-faint);
+	transition: transform 150ms ease;
+	--icon-size: 1rem;
+}
+
+.tmr-jumper-open .tmr-jumper-chevron {
+	transform: rotate(90deg);
+}
+
+.modal.tmr-jumper button.tmr-jumper-row.tmr-jumper-in-path {
+	font-weight: 600;
+	color: var(--text-accent);
+}
+
+.modal.tmr-jumper button.tmr-jumper-row.tmr-jumper-active {
+	font-weight: 600;
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.modal.tmr-jumper button.tmr-jumper-row.tmr-jumper-active .tmr-jumper-crumb,
+.modal.tmr-jumper button.tmr-jumper-row.tmr-jumper-active .tmr-jumper-count,
+.modal.tmr-jumper button.tmr-jumper-row.tmr-jumper-active .tmr-jumper-chevron {
+	color: var(--text-on-accent);
+}
+
+.tmr-jumper-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(52px, 1fr));
+	gap: 6px;
+	padding: 0.35rem 0.5rem 0.75rem;
+}
+
+.modal.tmr-jumper button.tmr-jumper-cell {
+	height: 48px;
+	min-width: 0;
+	padding: 0;
+	margin: 0;
+	border-radius: 10px;
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-primary-alt);
+	box-shadow: none;
+	color: var(--text-normal);
+	font-size: 1rem;
+	font-variant-numeric: tabular-nums;
+	cursor: pointer;
+}
+
+.modal.tmr-jumper button.tmr-jumper-cell.tmr-jumper-active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+	font-weight: 600;
+}
