@@ -862,6 +862,12 @@ export class ReaderView extends ItemView {
 	 *  navigation, and the next reader click sets the far endpoint. */
 	private isExtending = false;
 	private extendAnchor: { node: Node; offset: number } | null = null;
+	/** Spread the extend was armed on. Touch only: there, the edge strips keep
+	 *  turning pages rather than ending the highlight (see `handleExtendTap`). */
+	private extendAnchorSpread = -1;
+	/** The range behind the raised GlossBar, kept so Extend still has its
+	 *  anchor if the tap on the tile cost the native selection (iOS). */
+	private activeRange: Range | null = null;
 	private extendHintEl: HTMLElement | null = null;
 	/** Drag-select page turning (desktop). True from a left-button press in the
 	 *  content until its release; while it holds, a pointer parked in a side
@@ -1747,6 +1753,10 @@ export class ReaderView extends ItemView {
 		}
 
 		this.registerDomEvent(this.spreadEl, "click", (e: MouseEvent) => {
+			// While a touch extend is armed, every tap belongs to it — a link or
+			// saved highlight under the finger is just where the highlight ends.
+			// The root's tap handler routes it (handleExtendTap).
+			if (Platform.isMobile && this.isExtending) return;
 			// Saved-highlight rects sit at z-index: 0 with pointer-events: none,
 			// so the click target is the underlying paragraph. Hit-test the
 			// pointer against the rendered rects: if it lands on an AI-bearing
@@ -4075,6 +4085,11 @@ export class ReaderView extends ItemView {
 		const sel = window.getSelection();
 		// A click while extending sets the far endpoint of the anchored range.
 		if (this.isExtending) {
+			// Touch: a tap never leaves a caret to read, and dropping the native
+			// selection when the extend was armed fires a selectionchange of its
+			// own. Only a real selection (a long-press) ends the extend from
+			// here; taps are routed by handleExtendTap.
+			if (Platform.isMobile && (!sel || sel.isCollapsed || sel.rangeCount === 0)) return;
 			if (sel) this.finishExtend(sel);
 			return;
 		}
@@ -4199,6 +4214,7 @@ export class ReaderView extends ItemView {
 		this.activeHighlight = cursorRange;
 		this.activeSelectionText = sel.toString();
 		this.activeSelectionRect = anchorRect;
+		this.activeRange = sel.getRangeAt(0).cloneRange();
 		this.renderHighlightOverlay(cursorRange);
 		this.glossSurface.hideInput();
 		// The bar still wins at the page end — extend is the only cross-boundary path.
@@ -4242,26 +4258,35 @@ export class ReaderView extends ItemView {
 		return next.left >= rightEdge + margin || next.top >= bottomEdge;
 	}
 
-	/** Bounding rect of the position immediately after a range's end: the next
-	 *  character in the same text node, else the first character of the next
-	 *  non-empty text node in document order within the content. Null at the end
-	 *  of the unit's content. */
+	/** Bounding rect of the next visible character after a range's end: the
+	 *  next non-space character in the same text node, else the first one in
+	 *  the next non-empty text node in document order within the content. Null
+	 *  at the end of the unit's content.
+	 *
+	 *  Spaces and punctuation are skipped: a long-press on the page's last
+	 *  word selects the word alone, leaving its full stop and the line's
+	 *  trailing space behind on the same line, and the page end would never be
+	 *  recognised. What counts is where the next *word* is. */
 	private rectAfterSelectionEnd(range: Range): DOMRect | null {
 		const node = range.endContainer;
-		const offset = range.endOffset;
 		const probe = document.createRange();
-		if (node.nodeType === Node.TEXT_NODE && offset < (node.textContent?.length ?? 0)) {
-			probe.setStart(node, offset);
-			probe.setEnd(node, offset + 1);
-			const r = probe.getBoundingClientRect();
-			if (r.width || r.height) return r;
+		const firstGlyph = (text: Node, from: number): DOMRect | null => {
+			const data = text.textContent ?? "";
+			for (let i = from; i < data.length; i++) {
+				if (/[\s\p{P}]/u.test(data[i])) continue;
+				probe.setStart(text, i);
+				probe.setEnd(text, i + 1);
+				const r = probe.getBoundingClientRect();
+				return r.width || r.height ? r : null;
+			}
+			return null;
+		};
+		if (node.nodeType === Node.TEXT_NODE) {
+			const r = firstGlyph(node, range.endOffset);
+			if (r) return r;
 		}
 		const nextNode = this.nextTextNode(node);
-		if (!nextNode) return null;
-		probe.setStart(nextNode, 0);
-		probe.setEnd(nextNode, Math.min(1, nextNode.textContent?.length ?? 0));
-		const r = probe.getBoundingClientRect();
-		return r.width || r.height ? r : null;
+		return nextNode ? firstGlyph(nextNode, 0) : null;
 	}
 
 	/** Next non-whitespace text node after `from` in document order, scoped to
@@ -4287,13 +4312,84 @@ export class ReaderView extends ItemView {
 	 *  The next reader click (`finishExtend`) sets the far endpoint. */
 	private beginExtend(): void {
 		const sel = window.getSelection();
-		if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-		const range = sel.getRangeAt(0);
-		if (!this.spreadEl?.contains(range.startContainer)) return;
+		const range = sel && sel.rangeCount > 0 && !sel.isCollapsed ? sel.getRangeAt(0) : this.activeRange;
+		if (!range || !this.spreadEl?.contains(range.startContainer)) return;
 		this.extendAnchor = { node: range.startContainer, offset: range.startOffset };
+		this.extendAnchorSpread = this.currentSpread;
 		this.isExtending = true;
 		this.glossSurface.hideBar();
+		// Touch: let the native selection go. Left up, iOS keeps its handles and
+		// callout over the page, and every following tap reads as "dismiss the
+		// selection" — which is what swallowed the page turn. The painted
+		// overlay keeps the anchored passage marked.
+		if (Platform.isMobile) sel?.removeAllRanges();
 		this.showExtendHint();
+	}
+
+	/** A tap while a touch extend is armed. On the anchor's own page the edge
+	 *  strips still turn pages — the tile is only offered when the selection
+	 *  runs to the page end, so there's nothing past it there to end on, and
+	 *  "tap the edge" is how a reader turns a page. Past that page, a tap on
+	 *  text ends the highlight wherever it lands (a word near the edge is as
+	 *  likely an ending as one in the middle), and only a tap that misses the
+	 *  text — the margins — turns. The hint's arrows turn from anywhere. */
+	private handleExtendTap(e: MouseEvent): void {
+		e.preventDefault();
+		const zone = this.tapZoneEdges();
+		const dir = e.clientX <= zone.left ? -1 : e.clientX >= zone.right ? 1 : 0;
+		const hit = this.textHitAt(e.clientX, e.clientY);
+		if (dir !== 0 && (this.currentSpread === this.extendAnchorSpread || !hit)) {
+			this.turnForExtend(dir);
+			return;
+		}
+		if (!hit) return;
+		const anchor = this.extendAnchor;
+		if (!anchor) return;
+		const probe = document.createRange();
+		let forward = true;
+		try {
+			probe.setStart(anchor.node, anchor.offset);
+			forward = probe.comparePoint(hit.node, hit.index) >= 0;
+		} catch { return; }
+		const offset = snapToWord(hit.node.data, hit.index, forward);
+		const glyph = document.createRange();
+		glyph.setStart(hit.node, hit.index);
+		glyph.setEnd(hit.node, hit.index + 1);
+		this.completeExtend(hit.node, offset, glyph.getBoundingClientRect());
+	}
+
+	/** The text glyph under a point inside the content, or null when the point
+	 *  is in a margin, a gap between paragraphs, or off the text. caretRange-
+	 *  FromPoint snaps to the nearest caret from anywhere, so the glyph's own
+	 *  box is checked against the point. */
+	private textHitAt(x: number, y: number): { node: Text; index: number } | null {
+		const caret = document.caretRangeFromPoint?.(x, y);
+		const node = caret?.startContainer;
+		if (!caret || !node || node.nodeType !== Node.TEXT_NODE || !this.contentNode?.contains(node)) return null;
+		const text = node as Text;
+		const probe = document.createRange();
+		const slop = 4;
+		for (const i of [caret.startOffset, caret.startOffset - 1]) {
+			if (i < 0 || i >= text.data.length) continue;
+			probe.setStart(text, i);
+			probe.setEnd(text, i + 1);
+			const r = probe.getBoundingClientRect();
+			if (r.width && x >= r.left - slop && x <= r.right + slop && y >= r.top && y <= r.bottom) return { node: text, index: i };
+		}
+		return null;
+	}
+
+	/** Turn under an armed extend, within the unit only: the next unit is a
+	 *  separate DOM, and mounting it would strand the anchor. */
+	private turnForExtend(dir: -1 | 1): void {
+		const unit = this.getCurrentUnit();
+		const next = this.currentSpread + dir;
+		if (!unit || next < 0 || next >= unit.spreadCount) {
+			new Notice("A highlight can't run past the end of the chapter.");
+			return;
+		}
+		this.goToSpread(next);
+		this.registerReadingTurn();
 	}
 
 	/** Complete an anchored selection: span from the frozen anchor to the just-
@@ -4308,10 +4404,22 @@ export class ReaderView extends ItemView {
 		if (!anchor || sel.rangeCount === 0) return;
 
 		const endRange = sel.getRangeAt(0);
-		const endNode = endRange.endContainer;
-		const endOffset = endRange.endOffset;
+		// Position the bar at the click (the visible endpoint); the full range's
+		// own rect would reach off-screen onto the anchor's page.
+		this.completeExtend(endRange.endContainer, endRange.endOffset, endRange.getBoundingClientRect(), anchor);
+	}
+
+	/** Span from the frozen anchor to `(endNode, endOffset)`, ordered into
+	 *  document order, make it the selection and raise the bar at `endRect`.
+	 *  Shared by the desktop click / touch long-press path (`finishExtend`) and
+	 *  the touch tap path (`handleExtendTap`). */
+	private completeExtend(endNode: Node, endOffset: number, endRect: DOMRect, anchor = this.extendAnchor): void {
+		this.isExtending = false;
+		this.extendAnchor = null;
+		this.hideExtendHint();
+		const sel = window.getSelection();
 		const sp = this.spreadEl;
-		if (!sp || !sp.contains(anchor.node) || !sp.contains(endNode)) return;
+		if (!anchor || !sel || !sp || !sp.contains(anchor.node) || !sp.contains(endNode)) return;
 
 		// Order the two boundary points so setStart/setEnd never go backwards.
 		const probe = document.createRange();
@@ -4332,11 +4440,8 @@ export class ReaderView extends ItemView {
 		} catch { return; }
 		if (full.collapsed) return;
 
-		// Position the bar at the click (the visible endpoint); the full range's
-		// own rect would reach off-screen onto the anchor's page.
-		const clickRect = endRange.getBoundingClientRect();
-		const rect = clickRect.width || clickRect.height || clickRect.top || clickRect.left
-			? clickRect
+		const rect = endRect.width || endRect.height || endRect.top || endRect.left
+			? endRect
 			: full.getBoundingClientRect();
 
 		sel.removeAllRanges();
@@ -4346,17 +4451,55 @@ export class ReaderView extends ItemView {
 
 	private ensureExtendHint(): HTMLElement {
 		if (this.extendHintEl) return this.extendHintEl;
-		const el = document.body.createDiv({
-			cls: "tmr-extend-hint tmr-hidden",
-			text: "Turn the page, then click where the highlight should end · Esc to cancel",
-		});
+		let el: HTMLElement;
+		if (Platform.isMobile) {
+			// Touch has no Esc and no click-to-place caret, so the hint carries
+			// its own controls: turn either way, or cancel.
+			el = document.body.createDiv({ cls: "tmr-extend-hint tmr-extend-hint-touch tmr-hidden" });
+			const btn = (icon: string, label: string, run: () => void) => {
+				const b = el.createEl("button", { cls: "tmr-extend-hint-btn clickable-icon", attr: { "aria-label": label } });
+				setIcon(b, icon);
+				this.registerDomEvent(b, "click", (e: MouseEvent) => {
+					e.stopPropagation();
+					run();
+				});
+			};
+			btn("chevron-left", "Previous page", () => this.turnForExtend(-1));
+			el.createSpan({ cls: "tmr-extend-hint-text", text: "Turn the page, then tap where the highlight ends" });
+			btn("chevron-right", "Next page", () => this.turnForExtend(1));
+			btn("x", "Cancel", () => this.dismissGloss());
+		} else {
+			el = document.body.createDiv({
+				cls: "tmr-extend-hint tmr-hidden",
+				text: "Turn the page, then click where the highlight should end · Esc to cancel",
+			});
+		}
 		applyGlossTheme(el, this.plugin.settings);
 		this.extendHintEl = el;
 		return el;
 	}
 
 	private showExtendHint(): void {
-		this.ensureExtendHint().removeClass("tmr-hidden");
+		const el = this.ensureExtendHint();
+		el.removeClass("tmr-hidden");
+		if (!Platform.isMobile) return;
+		// Take the GlossBar's place — the navbar slot on a phone, the bottom
+		// edge on a tablet — so the strip covers chrome, not the page's last
+		// lines, which is where the highlight usually runs on from.
+		const slot = getNavbarSlot();
+		el.style.width = slot ? `${slot.width}px` : "";
+		const rect = el.getBoundingClientRect();
+		const safe = getSafeViewport();
+		let top: number;
+		if (slot) top = slot.top + (slot.height - rect.height) / 2;
+		else {
+			// Tablet: into the footer band under the text where it fits, else
+			// the GlossBar's spot off the bottom edge.
+			const sp = this.spreadEl?.getBoundingClientRect();
+			const textBottom = sp && this.spreadEl ? sp.bottom - (parseFloat(getComputedStyle(this.spreadEl).paddingBottom) || 0) : 0;
+			top = Math.min(safe.bottom - rect.height - 4, Math.max(textBottom + 6, safe.bottom - rect.height - 16));
+		}
+		el.setCssProps({ left: `${(safe.left + safe.right) / 2}px`, top: `${top}px`, bottom: "auto" });
 	}
 
 	private hideExtendHint(): void {
@@ -5028,6 +5171,7 @@ export class ReaderView extends ItemView {
 		// boundary all route here).
 		this.isExtending = false;
 		this.extendAnchor = null;
+		this.activeRange = null;
 		this.hideExtendHint();
 		this.clearHighlightOverlay();
 		window.getSelection()?.removeAllRanges();
@@ -5576,8 +5720,13 @@ export class ReaderView extends ItemView {
 		// also turn a page underneath it. (The highlight editor is covered by
 		// `tapDismisses`, captured at pointerdown before it closes.)
 		if (this.searchOpen || this.glossSurface.inputOpen) return;
-		if (this.referenceTapEl) return;
 		const target = e.target as Element | null;
+		if (this.isExtending) {
+			if (target?.closest("button, input, textarea, .tmr-footer, .tmr-toolbar-title")) return;
+			this.handleExtendTap(e);
+			return;
+		}
+		if (this.referenceTapEl) return;
 		if (target?.closest("button, a[href], input, textarea, .tmr-footer, .tmr-toc, .tmr-highlights-panel, .tmr-search-results, .tmr-toolbar-title")) return;
 		// A tap that ends a selection belongs to the gloss grammar — the GlossBar
 		// is opening over it and a page turn would yank the text out from under.
@@ -7415,4 +7564,23 @@ async function readPickedFolder(picked: Map<string, File>): Promise<EpubPackFs> 
 			return data;
 		},
 	};
+}
+
+const WORD_CHAR = /[\p{L}\p{N}_'’-]/u;
+const TRAILING_PUNCT = /[.,;:!?…)\]}"”’»]/u;
+
+/** Where a tapped extend endpoint should land, given the glyph at `index`:
+ *  a tap names a word, not a caret position, so the highlight takes the whole
+ *  word — to its end (and any closing punctuation) running forward, to its
+ *  start running backward. A tapped space or symbol is taken as-is. */
+export function snapToWord(text: string, index: number, forward: boolean): number {
+	if (!WORD_CHAR.test(text[index] ?? "")) return forward ? index + 1 : index;
+	let i = index;
+	if (forward) {
+		while (i < text.length && WORD_CHAR.test(text[i])) i++;
+		while (i < text.length && TRAILING_PUNCT.test(text[i])) i++;
+		return i;
+	}
+	while (i > 0 && WORD_CHAR.test(text[i - 1])) i--;
+	return i;
 }

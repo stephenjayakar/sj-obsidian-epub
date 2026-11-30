@@ -1407,6 +1407,40 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 	pointer-events: none;
 }
 
+/* Touch: the hint is the extend's control strip — arrows to turn, × to
+   cancel — since there's no Esc, and the edge strips stop turning once a tap
+   on text means "end here". Sits where the GlossBar was. */
+.tmr-extend-hint.tmr-extend-hint-touch {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	padding: 2px;
+	width: max-content;
+	max-width: calc(100vw - 24px);
+	border-radius: 12px;
+	font-size: 13px;
+	pointer-events: auto;
+}
+
+.tmr-extend-hint-touch .tmr-extend-hint-text {
+	flex: 1 1 auto;
+	min-width: 0;
+	padding: 0 4px;
+}
+
+.tmr-extend-hint-touch .tmr-extend-hint-btn {
+	flex: 0 0 auto;
+	width: 44px;
+	height: 44px;
+	padding: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: none;
+	box-shadow: none;
+	color: inherit;
+}
+
 .tmr-extend-hint.tmr-3c-mode:not([data-tmr-theme="light"]) {
 	background: #1d1b1c;
 	border-color: #ffffff14;

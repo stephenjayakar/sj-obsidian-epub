@@ -125,6 +125,8 @@ A cheat sheet — **"How to use the reader"** — opens the first time you open 
 
 On mobile, tap the left or right edge to turn the page and the middle to reveal the controls. To jump to a chapter, tap the middle and then the chapter pill at the bottom (or the title at the top on a phone): it opens a full-screen list you can filter ("psalm 119", "john 3"), with a number grid for books that have many chapters.
 
+To highlight across a page break, select up to the end of the page and tap the **Extend** tile (↔) on the highlight bar. Turn the page by tapping the right edge (or the arrows on the hint strip), then tap the word where the highlight should end. On desktop you can also drag the selection into the side margin and the page turns under it.
+
 ## Requirements & disclosures
 
 - **Desktop and mobile.** Phones and tablets are fully supported, though Android has seen less testing than iOS — reports welcome. Importing books from outside the vault is desktop-only (it uses Node/Electron APIs mobile doesn't have); books already in your vault open anywhere.
