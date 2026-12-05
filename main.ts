@@ -48,6 +48,7 @@ import {
 } from "./epub";
 import { OffsetMap, type CursorRange, isRegisterableBlock, REGISTERABLE_BLOCK_SELECTOR } from "./pretext-layer";
 import { justifyParagraphs, clearJustification, trimJustifyCaches } from "./justify";
+import { continuationAt, splitBlockAtFragment, clearLookupSplits, splitStillAligned, type FragmentHit } from "./lookup-split";
 import { isLocalEndpoint, probeProvider, starterModel, type AiProvider, type ProviderKind, type LocalRuntime } from "./ai-client";
 import { findFlaggedDocs, processPendingInFile } from "./ai-queue";
 import { LibraryView, LIBRARY_VIEW_TYPE } from "./library-view";
@@ -873,6 +874,14 @@ export class ReaderView extends ItemView {
 	 *  content until its release; while it holds, a pointer parked in a side
 	 *  margin turns the page under the selection — see `onSelectionDragMove`. */
 	private dragSelecting = false;
+	/** Where that press started, so a drag can be told from a held force click. */
+	private dragStart: { x: number; y: number } | null = null;
+	/** macOS Look Up: the block currently split so the text under the pointer
+	 *  starts its own block at a column boundary (see lookup-split.ts). */
+	private lookupSplit: FragmentHit | null = null;
+	private lookupSplitTimer: number | null = null;
+	/** Last pointer position over the spread, for re-checking after a page turn. */
+	private lookupPointer: { x: number; y: number } | null = null;
 	private dragTurnDir: -1 | 0 | 1 = 0;
 	private dragTurnTimer: number | null = null;
 	private savedHighlights: SavedHighlight[] = [];
@@ -1066,6 +1075,9 @@ export class ReaderView extends ItemView {
 
 	async onOpen(): Promise<void> {
 		this.resizeObserver = new ResizeObserver(() => {
+			// Runs after layout, before paint: undo a Look Up split now, so the
+			// reflowed columns never draw with a break at the old boundary.
+			this.clearLookupSplit();
 			if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
 			this.resizeTimer = window.setTimeout(() => {
 				this.resizeTimer = null;
@@ -1303,6 +1315,8 @@ export class ReaderView extends ItemView {
 		this.isExtending = false;
 		this.extendAnchor = null;
 		this.endSelectionDrag();
+		this.clearLookupSplit();
+		this.lookupPointer = null;
 		this.annotationPreview.hide();
 		this.closeHighlightEditor();
 		this.clearHighlightOverlay();
@@ -1403,6 +1417,7 @@ export class ReaderView extends ItemView {
 	 *  from `saveSettings`, which fires for every settings change, and rebuilding a
 	 *  book because someone toggled streaming would be absurd. */
 	applyReaderAppearance(): void {
+		this.clearLookupSplit();
 		applyCssVars(this.contentEl, appearanceVars(this.plugin.settings));
 		const adjacent = this.plugin.settings.readerAdjacentPages;
 		this.contentEl.toggleClass("tmr-adjacent-muted", adjacent === "muted");
@@ -1746,9 +1761,12 @@ export class ReaderView extends ItemView {
 		if (!Platform.isMobile) {
 			this.registerDomEvent(this.spreadEl, "mousemove", (e: MouseEvent) => {
 				this.handleAnnotationHover(e);
+				this.scheduleLookupSplit(e);
 			});
 			this.registerDomEvent(this.spreadEl, "mouseleave", () => {
 				this.hideAnnotationPreview();
+				this.lookupPointer = null;
+				this.clearLookupSplit();
 			});
 		}
 
@@ -1827,7 +1845,15 @@ export class ReaderView extends ItemView {
 			if (dir > 0) void this.advance();
 			else void this.retreat();
 		});
-		this.registerDomEvent(this.spreadEl, "mouseup", () => this.raiseGlossForSelection());
+		this.registerDomEvent(this.spreadEl, "mouseup", () => {
+			// A Look Up split adds a block boundary that Selection.toString()
+			// renders as a newline; the gesture it served is over by now.
+			this.clearLookupSplit();
+			this.raiseGlossForSelection();
+			// The next press may be a force click on the same spot, with no
+			// mousemove in between to re-split.
+			this.recheckLookupSplit(ReaderView.LOOKUP_SETTLE_MS);
+		});
 
 		// Drag a selection into the side margin — where the neighbouring page
 		// already peeks in — and the page turns under it, so a highlight can run
@@ -1835,7 +1861,13 @@ export class ReaderView extends ItemView {
 		// is driven by native handles that never report their drag to us.
 		if (!Platform.isMobile) {
 			this.registerDomEvent(this.contentNode, "mousedown", (e: MouseEvent) => {
-				if (e.button === 0) this.dragSelecting = true;
+				if (e.button !== 0) return;
+				this.dragSelecting = true;
+				this.dragStart = { x: e.clientX, y: e.clientY };
+				// Double/triple click select by word/paragraph in the default
+				// action that follows — let them see the paragraph whole. A
+				// single press stays split: it may be the start of a force click.
+				if (e.detail > 1) this.clearLookupSplit();
 			});
 			this.registerDomEvent(document, "mousemove", (e: MouseEvent) => this.onSelectionDragMove(e));
 			this.registerDomEvent(document, "mouseup", () => this.endSelectionDrag());
@@ -2884,6 +2916,7 @@ export class ReaderView extends ItemView {
 	}
 
 	private async mountCurrentUnitNow(unitIdx: number, spread: number): Promise<void> {
+		this.clearLookupSplit();
 		if (this.isGlossActive()) this.dismissGloss();
 		const token = ++this.renderToken;
 		this.currentUnitIndex = Math.max(0, Math.min(unitIdx, this.units.length - 1));
@@ -3079,6 +3112,7 @@ export class ReaderView extends ItemView {
 		} else {
 			this.contentNode.style.transform = `translateX(-${targetX}px)`;
 		}
+		this.recheckLookupSplit(320);
 		const sectionIdx = this.getCurrentSectionIndex();
 		this.spineIndex = this.sections[sectionIdx]?.startSpine ?? 0;
 		this.posAnchor = {
@@ -3106,6 +3140,7 @@ export class ReaderView extends ItemView {
 	 *  standard two-column spread layout. */
 	private applyContentLayout(unit: RenderUnit): void {
 		if (!this.contentNode) return;
+		this.clearLookupSplit();
 		this.syncSpreadLayoutMode(this.spreadEl);
 		if (this.layoutMode !== "single" && unit.singlePage) {
 			// Clear inline column styles so the CSS class takes over
@@ -3127,6 +3162,8 @@ export class ReaderView extends ItemView {
 	 *  Both directions are no-ops when there is nothing to change. */
 	private syncJustification(root: HTMLElement | null, breaksOnly = false): void {
 		if (!root) return;
+		// Justify walks and rewrites paragraphs; it must see the book's own DOM.
+		if (this.lookupSplit && root.contains(this.lookupSplit.block)) this.clearLookupSplit();
 		if (effectiveJustify(this.plugin.settings.readerJustify) === "knuth") {
 			const lang = this.book?.language ?? "";
 			justifyParagraphs(root, {
@@ -3360,6 +3397,7 @@ export class ReaderView extends ItemView {
 			return;
 		}
 		this.contentEl.removeClass("tmr-kbd-frozen");
+		this.clearLookupSplit();
 		const id = ++this.layoutPassId;
 		void this.runLayoutPass(async () => {
 			if (id !== this.layoutPassId) return;
@@ -4159,6 +4197,12 @@ export class ReaderView extends ItemView {
 			this.endSelectionDrag();
 			return;
 		}
+		// A real drag (not a force click held in place) is selecting text:
+		// undo any Look Up split so the selection sees one paragraph.
+		if (this.lookupSplit && this.dragStart &&
+			Math.hypot(e.clientX - this.dragStart.x, e.clientY - this.dragStart.y) > 4) {
+			this.clearLookupSplit();
+		}
 		const dir = this.dragEdgeDirection(e.clientX);
 		if (dir === this.dragTurnDir) return;
 		this.clearDragTurnTimer();
@@ -4199,8 +4243,91 @@ export class ReaderView extends ItemView {
 
 	private endSelectionDrag(): void {
 		this.dragSelecting = false;
+		this.dragStart = null;
 		this.dragTurnDir = 0;
 		this.clearDragTurnTimer();
+	}
+
+	// ─── macOS Look Up ───────────────────────────────────────────────────────
+	// Force click / three-finger tap Look Up is resolved by Chromium itself and
+	// fails on text in a paragraph's continuation column (lookup-split.ts has
+	// the details). While the pointer rests on such text, that paragraph is
+	// split at the column boundary — invisibly — so the gesture finds the word.
+	// One paragraph at a time, macOS desktop only, undone before any relayout.
+
+	private static readonly LOOKUP_SETTLE_MS = 60;
+
+	private lookupSplitsEnabled(): boolean {
+		return Platform.isMacOS && !Platform.isMobile;
+	}
+
+	private scheduleLookupSplit(e: MouseEvent): void {
+		if (!this.lookupSplitsEnabled()) return;
+		this.lookupPointer = { x: e.clientX, y: e.clientY };
+		if (this.lookupSplitTimer !== null) window.clearTimeout(this.lookupSplitTimer);
+		this.lookupSplitTimer = null;
+		// A held button is a selection drag (or a force click already under
+		// way, whose split is in place): leave the DOM alone.
+		if (e.buttons !== 0) return;
+		this.lookupSplitTimer = window.setTimeout(() => {
+			this.lookupSplitTimer = null;
+			this.updateLookupSplit();
+		}, ReaderView.LOOKUP_SETTLE_MS);
+	}
+
+	/** Re-check under a pointer that hasn't moved: after a page turn has
+	 *  slid new text under it, or after a click undid the split. */
+	private recheckLookupSplit(delayMs: number): void {
+		if (!this.lookupSplitsEnabled() || !this.lookupPointer) return;
+		if (this.lookupSplitTimer !== null) window.clearTimeout(this.lookupSplitTimer);
+		this.lookupSplitTimer = window.setTimeout(() => {
+			this.lookupSplitTimer = null;
+			this.updateLookupSplit();
+		}, delayMs);
+	}
+
+	private updateLookupSplit(): void {
+		const root = this.contentNode;
+		const at = this.lookupPointer;
+		if (!root || !root.isConnected || !at) return;
+		const hit = continuationAt(root, at.x, at.y);
+		const cur = this.lookupSplit;
+		if (cur && hit && cur.block === hit.block && cur.fragment === hit.fragment &&
+			splitStillAligned(cur.block, cur.fragment)) return;
+		this.clearLookupSplit();
+		if (!hit) return;
+		// Live DOM points the split would have to carry: leave those states be.
+		if (this.dragSelecting || this.isExtending || this.isGlossActive() || this.highlightEditor.isOpen) return;
+		const sel = window.getSelection();
+		if (sel && !sel.isCollapsed) return;
+		if (splitBlockAtFragment(hit.block, hit.fragment, this.liveRanges())) this.lookupSplit = hit;
+	}
+
+	/** Undo the current Look Up split, keeping the selection, the gloss range
+	 *  and the extend anchor on the same text. */
+	private clearLookupSplit(): void {
+		if (this.lookupSplitTimer !== null) window.clearTimeout(this.lookupSplitTimer);
+		this.lookupSplitTimer = null;
+		const split = this.lookupSplit;
+		if (!split) return;
+		this.lookupSplit = null;
+		let anchor: Range | null = null;
+		if (this.extendAnchor) {
+			anchor = document.createRange();
+			anchor.setStart(this.extendAnchor.node, this.extendAnchor.offset);
+		}
+		clearLookupSplits(split.block, anchor ? [...this.liveRanges(), anchor] : this.liveRanges());
+		if (anchor && this.extendAnchor) {
+			this.extendAnchor = { node: anchor.startContainer, offset: anchor.startOffset };
+		}
+	}
+
+	private liveRanges(): Range[] {
+		const ranges: Range[] = [];
+		const sel = window.getSelection();
+		if (sel && sel.rangeCount > 0) ranges.push(sel.getRangeAt(0));
+		if (this.activeRange) ranges.push(this.activeRange);
+		return ranges;
 	}
 
 	/** Resolve a native selection to a stored `CursorRange`, paint the active

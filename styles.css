@@ -6534,3 +6534,18 @@ body.is-mobile .tmr-root .tmr-jump-btn {
 	color: var(--text-on-accent);
 	font-weight: 600;
 }
+
+/* macOS Look Up split (lookup-split.ts): the continuation of a paragraph,
+   wrapped at a column boundary while the pointer rests on it. It must add
+   nothing to the layout — the line already breaks exactly there. */
+.tmr-lookup-split {
+	display: block !important;
+	text-indent: 0 !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	border: 0 !important;
+	float: none !important;
+}
+.tmr-lookup-split-justify {
+	text-align-last: justify !important;
+}
