@@ -1,6 +1,6 @@
 {
   "name": "third-mind-reader",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "description": "Third Mind Reader — Obsidian Plugin",
   "main": "main.js",
   "scripts": {
