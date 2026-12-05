@@ -1417,7 +1417,6 @@ export class ReaderView extends ItemView {
 	 *  from `saveSettings`, which fires for every settings change, and rebuilding a
 	 *  book because someone toggled streaming would be absurd. */
 	applyReaderAppearance(): void {
-		this.clearLookupSplit();
 		applyCssVars(this.contentEl, appearanceVars(this.plugin.settings));
 		const adjacent = this.plugin.settings.readerAdjacentPages;
 		this.contentEl.toggleClass("tmr-adjacent-muted", adjacent === "muted");
@@ -1426,6 +1425,9 @@ export class ReaderView extends ItemView {
 		this.updateJustifyButton();
 		const signature = this.appearanceSignature();
 		if (signature === this.appliedAppearance) return;
+		// Text metrics moved: a Look Up split's boundary is stale. (Not on every
+		// save — saveSettings runs this for unrelated toggles too.)
+		this.clearLookupSplit();
 		const first = this.appliedAppearance === "";
 		this.appliedAppearance = signature;
 		// No book on screen yet (renderShell) — the load that follows measures at
