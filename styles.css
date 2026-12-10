@@ -2855,6 +2855,61 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	--callout-icon: lucide-bookmark;
 }
 
+/* Open entries (1.0.12+): companion docs list every highlight expanded, so
+   the box has to read like a note, not a widget. The mode colour drops to a
+   thin left rule, a faint wash and the icon; the title is just the paragraph
+   (`¶12`) in small muted type, since the chapter is the `##` heading above.
+   The quoted passage is muted and the reader's own note sits under it at
+   full strength. Applies in Reading view and Live Preview alike. */
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) {
+	background-color: color-mix(in srgb, var(--callout-color) 5%, transparent);
+	border: none;
+	border-left: 3px solid color-mix(in srgb, var(--callout-color) 75%, transparent);
+	border-radius: 0 var(--radius-s, 4px) var(--radius-s, 4px) 0;
+	padding: 6px 14px 8px;
+	mix-blend-mode: normal;
+}
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) .callout-title {
+	gap: 6px;
+	padding: 0;
+	font-size: var(--font-ui-smaller, 12px);
+	color: var(--text-faint);
+}
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) .callout-title-inner {
+	font-weight: var(--font-normal, 400);
+	color: var(--text-faint);
+}
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) .callout-icon {
+	color: var(--callout-color);
+	opacity: 0.85;
+}
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) .callout-icon .svg-icon {
+	width: 14px;
+	height: 14px;
+}
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) .callout-content {
+	padding: 0;
+	margin-top: 2px;
+}
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) .callout-content > blockquote {
+	margin: 2px 0 6px;
+	padding: 0 0 0 10px;
+	border-left: 2px solid var(--background-modifier-border);
+	color: var(--text-muted);
+	font-style: normal;
+}
+.callout:is([data-callout="exclaim"], [data-callout="explain"], [data-callout="examine"],
+	[data-callout="emphasise"], [data-callout="enquiry"], [data-callout="bookmark"]) .callout-content > :last-child {
+	margin-bottom: 0;
+}
+
 /* ── GlossBar tile tooltip (body-scoped, tinted per mode) ──────────────────── */
 
 .tmr-gloss-tooltip {

@@ -46,6 +46,7 @@ import {
 	findCalloutBounds,
 	highlightModeBlocker,
 	rewriteCalloutBody,
+	removeCallout,
 	rewriteCalloutMode,
 	setAiPendingCount,
 	type ConversationTurn,
@@ -953,7 +954,7 @@ export class HighlightsPane extends Component {
 		const file = path ? this.app.vault.getFileByPath(path) : null;
 		if (file) {
 			try {
-				await this.app.vault.process(file, (doc) => this.removeCalloutFromDoc(doc, saved));
+				await this.app.vault.process(file, (doc) => removeCallout(doc, saved));
 			} catch (err) {
 				console.error("[ThirdMindReader] deleteHighlightAt failed", err);
 				new Notice("Third Mind Reader: failed to delete annotation");
@@ -1648,21 +1649,6 @@ export class HighlightsPane extends Component {
 			...body,
 			...lines.slice(endIdx),
 		].join("\n");
-	}
-
-	/** Excise a callout entirely from the companion doc, absorbing one adjacent
-	 *  blank line so deletions don't leave widening gaps. Returns the doc
-	 *  unchanged when the callout can't be located. */
-	private removeCalloutFromDoc(doc: string, saved: SavedHighlight): string {
-		const lines = doc.split("\n");
-		const bounds = findCalloutBounds(lines, saved);
-		if (!bounds) return doc;
-		let { startIdx } = bounds;
-		let { endIdx } = bounds;
-		if (lines[endIdx] === "") endIdx++;
-		else if (startIdx > 0 && lines[startIdx - 1] === "") startIdx--;
-		lines.splice(startIdx, endIdx - startIdx);
-		return lines.join("\n");
 	}
 
 	/** A bare-flagged conversation is an AI-mode callout with no user prompt

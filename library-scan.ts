@@ -99,7 +99,7 @@ export function companionDocPath(rawTitle: string): string {
 	return normalizePath(`${annotationsFolderPath()}/${sanitizeFileName(rawTitle)}-Annotations.md`);
 }
 
-/** Each Gloss entry begins with a `> [!mode]-` header line (see `buildCallout`),
+/** Each Gloss entry begins with a `> [!mode]` header line (see `buildCallout`),
  *  so counting those headers gives the mark count without parsing anchors. */
 const CALLOUT_HEADER_RE = /^>\s*\[!(?:exclaim|explain|examine|emphasise|enquiry)\]/gim;
 

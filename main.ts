@@ -67,13 +67,14 @@ import {
 	applyGlossTheme,
 	type GlossHostSettings,
 	buildCallout,
-	calloutHeader,
 	ensureCompanionDoc,
 	getNavbarSlot,
 	getSafeViewport,
 	hitTestHighlightRects,
 	isTextInputFocused,
 	parseSavedHighlights,
+	migrateCompanionDoc,
+	needsCompanionMigration,
 	quickHighlightOn,
 	registerTouchSelectionRaise,
 	type SavedHighlight,
@@ -4681,7 +4682,7 @@ export class ReaderView extends ItemView {
 	): Promise<void> {
 		const path = this.getCompanionDocPath();
 		if (!path) return;
-		const callout = this.buildCallout(modeId, userText, quote, highlight);
+		const { callout, section } = this.buildCallout(modeId, userText, quote, highlight);
 		const file = await ensureCompanionDoc(
 			this.app,
 			path,
@@ -4689,7 +4690,7 @@ export class ReaderView extends ItemView {
 			this.currentFile ? `[[${this.currentFile.path}]]` : "",
 		);
 		if (!file) return;
-		await appendCallout(this.app, file, callout);
+		await appendCallout(this.app, file, callout, section);
 
 		const chars = this.offsetMap.cursorRangeToChars(highlight);
 		const entry = this.offsetMap.get(highlight.paraId);
@@ -4728,7 +4729,12 @@ export class ReaderView extends ItemView {
 		try {
 			const file = this.app.vault.getFileByPath(path);
 			if (!file) return;
-			const content = await this.app.vault.cachedRead(file);
+			let content = await this.app.vault.cachedRead(file);
+			// A doc written by ≤ 1.0.11 (here, or synced in from a device still
+			// on it) gets the open, chapter-grouped layout before we read it.
+			if (needsCompanionMigration(content)) {
+				content = await this.app.vault.process(file, migrateCompanionDoc);
+			}
 			this.savedHighlights = parseSavedHighlights(content);
 		} catch (err) {
 			console.error("[ThirdMindReader] loadSavedHighlights failed", err);
@@ -4865,7 +4871,7 @@ export class ReaderView extends ItemView {
 			this.currentFile ? `[[${this.currentFile.path}]]` : "",
 		);
 		if (!file) return;
-		await appendCallout(this.app, file, built.callout);
+		await appendCallout(this.app, file, built.callout, built.section);
 
 		// Synthesise the in-memory record so the pane and the button update
 		// without a re-parse. -1 offsets are the rangeless marker.
@@ -4897,7 +4903,7 @@ export class ReaderView extends ItemView {
 	 *  doc readable on its own. */
 	private buildBookmarkCallout(
 		paraId: string,
-	): { callout: string; prefix: string; quote: string } | null {
+	): { callout: string; section: string; prefix: string; quote: string } | null {
 		const match = /^s(\d+)-p(\d+)$/.exec(paraId);
 		if (!match) return null;
 		const spineIdx = parseInt(match[1], 10);
@@ -4914,11 +4920,12 @@ export class ReaderView extends ItemView {
 		return {
 			callout: buildCallout({
 				modeId: BOOKMARK_MODE.id,
-				header: calloutHeader(quote, sectionLabel, `¶${paraIdx}`),
+				header: `¶${paraIdx}`,
 				anchor,
 				quote,
 				userText: "",
 			}),
+			section: sectionLabel,
 			prefix,
 			quote,
 		};
@@ -5229,14 +5236,16 @@ export class ReaderView extends ItemView {
 		userText: string,
 		quote: string,
 		highlight: CursorRange,
-	): string {
+	): { callout: string; section: string } {
 		const match = /^s(\d+)-p(\d+)$/.exec(highlight.paraId);
 		const spineIdx = match ? parseInt(match[1], 10) : 0;
 		const paraIdx = match ? parseInt(match[2], 10) : 0;
 		const sectionIdx = this.sectionIndexBySpine[spineIdx] ?? 0;
 		const sectionLabel = this.sections[sectionIdx]?.label ?? "";
 
-		const header = calloutHeader(quote, sectionLabel, `¶${paraIdx}`);
+		// The chapter is the `## ` heading the entry lands under; the callout
+		// title only needs the paragraph.
+		const header = `¶${paraIdx}`;
 
 		// CFI-style anchor: absolute char offsets within the paragraph's text
 		// (segment-agnostic) + a URL-encoded text prefix for drift recovery.
@@ -5261,7 +5270,7 @@ export class ReaderView extends ItemView {
 				`chars:${chars.startChar},${chars.endChar} prefix:"${prefix}" -->`;
 		}
 
-		return buildCallout({ modeId, header, anchor, quote, userText });
+		return { callout: buildCallout({ modeId, header, anchor, quote, userText }), section: sectionLabel };
 	}
 
 	private renderHighlightOverlay(cursorRange: CursorRange): void {
@@ -6142,6 +6151,24 @@ export default class ThirdMindReader extends Plugin {
 		this.addChild(this.pdfGloss);
 
 		this.app.workspace.onLayoutReady(() => void this.repairCompanionSourceLinks());
+		this.app.workspace.onLayoutReady(() => void this.migrateCompanionDocs());
+	}
+
+	/** Companion docs written by ≤ 1.0.11 collapsed every entry behind a
+	 *  `> [!mode]-` fold. Rewrite them into the open, chapter-grouped layout
+	 *  (see `migrateCompanionDoc`). Runs each load; no-ops once migrated. */
+	private async migrateCompanionDocs(): Promise<void> {
+		const folder = this.app.vault.getFolderByPath(annotationsFolderPath());
+		if (!folder) return;
+		for (const child of folder.children) {
+			if (!(child instanceof TFile) || child.extension !== "md") continue;
+			try {
+				if (!needsCompanionMigration(await this.app.vault.cachedRead(child))) continue;
+				await this.app.vault.process(child, migrateCompanionDoc);
+			} catch (err) {
+				console.error("[ThirdMindReader] companion-doc migration failed", child.path, err);
+			}
+		}
 	}
 
 	/** Companion docs created before 2026-07-24 wrote `source:` unquoted, which

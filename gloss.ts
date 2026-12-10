@@ -354,13 +354,10 @@ export async function ensureCompanionDoc(
 	}
 }
 
-/** Append a freshly built callout to a companion doc, normalising the blank-line
- *  padding so consecutive entries never run together. */
-export async function appendCallout(app: App, file: TFile, callout: string): Promise<void> {
-	await app.vault.process(file, (existing) => {
-		const pad = existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
-		return existing + pad + callout + "\n";
-	});
+/** Add a freshly built callout to a companion doc, under its chapter heading
+ *  and in book order (see `insertCallout`). `section` empty = no heading. */
+export async function appendCallout(app: App, file: TFile, callout: string, section = ""): Promise<void> {
+	await app.vault.process(file, (existing) => insertCallout(existing, callout, section));
 }
 
 /** Maintain the companion doc's `ai-pending` frontmatter count.
@@ -515,7 +512,10 @@ export function buildCallout(opts: {
 	sourceLink?: string;
 }): string {
 	const lines: string[] = [];
-	lines.push(`> [!${opts.modeId}]- ${opts.header}`);
+	// No fold marker: entries render open, so the doc reads top to bottom
+	// without a click per highlight. Docs written with `]-` (≤ 1.0.11) are
+	// rewritten by `migrateCompanionDoc`; the parser accepts both.
+	lines.push(`> [!${opts.modeId}]${opts.header ? " " + opts.header : ""}`);
 	lines.push(`> ${opts.anchor}`);
 	if (opts.quote.length > 0) {
 		for (const ql of opts.quote.split(/\r?\n/)) lines.push(`> > ${ql}`);
@@ -537,6 +537,316 @@ export function calloutHeader(quote: string, ...rest: string[]): string {
 	const snippet = quote.replace(/\s+/g, " ").trim();
 	const snippetShort = snippet.length > 48 ? snippet.slice(0, 48).trim() + "…" : snippet;
 	return [snippetShort, ...rest].filter(Boolean).join(" · ");
+}
+
+// ─── Companion-doc layout: chapter sections, ordered entries ─────────────────
+//
+// Since 1.0.12 a companion doc is grouped under `## <chapter>` headings (PDFs:
+// `## Page N`), entries sorted by position inside each chapter, and every
+// callout renders open (`> [!mode] ¶P`, no `-` fold marker). Everything that
+// isn't a callout — the reader's own notes, headings, `^block-id`s — is left
+// where it is: inserts land next to existing callouts, never inside free text.
+
+const LAYOUT_HEADER_RE = /^>\s*\[!(exclaim|explain|examine|emphasise|enquiry|bookmark)\]([-+]?)[ \t]*(.*)$/;
+const HEADING_RE = /^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/;
+const BLOCK_ID_RE = /^\^[A-Za-z0-9-]+[ \t]*$/;
+
+/** One callout in a companion doc, with the `^block-id` line that names it
+ *  (if any) — they move together so block references keep resolving. */
+interface CalloutUnit {
+	start: number;
+	/** Exclusive end of the callout's own `>` lines. */
+	bodyEnd: number;
+	/** Exclusive end including a trailing `^block-id` (and its blank line). */
+	end: number;
+	key: number[];
+}
+
+/** Doc-order key from an anchor comment: `[spine, para, startChar]` for EPUB
+ *  entries, `[page, beginIndex, beginOffset]` for PDF ones. */
+export function anchorSortKey(anchorLine: string): number[] {
+	const num = (re: RegExp): number => {
+		const m = re.exec(anchorLine);
+		return m ? parseInt(m[1], 10) : -1;
+	};
+	const page = num(/pdfPage:(\d+)/);
+	if (page >= 0) {
+		const sel = /pdfSel:(\d+),(\d+)/.exec(anchorLine);
+		return [page, sel ? parseInt(sel[1], 10) : -1, sel ? parseInt(sel[2], 10) : -1];
+	}
+	const para = /para:"?s(\d+)-p(\d+)/.exec(anchorLine);
+	const spine = para ? parseInt(para[1], 10) : num(/spine:(\d+)/);
+	return [spine, para ? parseInt(para[2], 10) : -1, num(/chars:(-?\d+)/)];
+}
+
+function compareKeys(a: number[], b: number[]): number {
+	for (let i = 0; i < Math.max(a.length, b.length); i++) {
+		const d = (a[i] ?? -1) - (b[i] ?? -1);
+		if (d !== 0) return d;
+	}
+	return 0;
+}
+
+/** Every Gloss callout in `lines` (header line immediately followed by a
+ *  `tmr-anchor` comment), in doc order. */
+function scanCallouts(lines: string[]): CalloutUnit[] {
+	const units: CalloutUnit[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		if (!LAYOUT_HEADER_RE.test(lines[i]) || !/<!--\s*tmr-anchor/.test(lines[i + 1] ?? "")) { i++; continue; }
+		const start = i;
+		const key = anchorSortKey(lines[i + 1]);
+		let j = i + 2;
+		while (j < lines.length && /^>/.test(lines[j]) && !LAYOUT_HEADER_RE.test(lines[j])) j++;
+		const bodyEnd = j;
+		let end = j;
+		if (BLOCK_ID_RE.test(lines[j] ?? "")) end = j + 1;
+		else if (lines[j] === "" && BLOCK_ID_RE.test(lines[j + 1] ?? "")) end = j + 2;
+		units.push({ start, bodyEnd, end, key });
+		i = end;
+	}
+	return units;
+}
+
+function headingAt(line: string): { level: number; text: string } | null {
+	const m = HEADING_RE.exec(line);
+	return m ? { level: m[1].length, text: m[2] } : null;
+}
+
+/** The `## ` heading text a new entry is grouped under. */
+export function sectionHeading(label: string): string {
+	return label.replace(/\s+/g, " ").trim();
+}
+
+/** Splice `block` into `lines` at `at`, keeping exactly one blank line on
+ *  each side of it. */
+function spliceBlock(lines: string[], at: number, block: string[]): string[] {
+	const before = lines.slice(0, at);
+	const after = lines.slice(at);
+	while (before.length && before[before.length - 1] === "") before.pop();
+	while (after.length && after[0] === "") after.shift();
+	const out = [...before];
+	if (out.length) out.push("");
+	out.push(...block);
+	out.push("");
+	out.push(...after);
+	return out;
+}
+
+/** Place a freshly built callout in a companion doc: under its chapter's
+ *  `## ` heading (created in doc order when missing), after the last entry
+ *  that comes before it in the book. Free text is never split. */
+export function insertCallout(doc: string, callout: string, section: string): string {
+	const calloutLines = callout.split("\n");
+	const key = anchorSortKey(calloutLines[1] ?? "");
+	const trailingNewline = doc.endsWith("\n");
+	const lines = (trailingNewline ? doc.slice(0, -1) : doc).split("\n");
+	const units = scanCallouts(lines);
+	const heading = sectionHeading(section);
+
+	const finish = (out: string[]): string => {
+		while (out.length && out[out.length - 1] === "") out.pop();
+		return out.join("\n") + "\n";
+	};
+
+	// Section bounds: heading line → next heading of level ≤ 2.
+	const sectionEnd = (h: number): number => {
+		let k = h + 1;
+		while (k < lines.length) {
+			const hd = headingAt(lines[k]);
+			if (hd && hd.level <= 2) break;
+			k++;
+		}
+		return k;
+	};
+
+	if (heading) {
+		// A chapter can have several sections (the reader's own notes split a
+		// run of entries): use the last one that starts at or before the new
+		// entry, else the first.
+		let h = -1;
+		for (let k = 0; k < lines.length; k++) {
+			const hd = headingAt(lines[k]);
+			if (hd?.level !== 2 || hd.text !== heading) continue;
+			if (h === -1) { h = k; continue; }
+			const end = sectionEnd(k);
+			const first = units.find((u) => u.start > k && u.start < end);
+			if (first && compareKeys(first.key, key) <= 0) h = k;
+		}
+		if (h !== -1) {
+			const end = sectionEnd(h);
+			const inSection = units.filter((u) => u.start > h && u.start < end);
+			if (inSection.length === 0) return finish(spliceBlock(lines, h + 1, calloutLines));
+			const prev = [...inSection].reverse().find((u) => compareKeys(u.key, key) <= 0);
+			return finish(spliceBlock(lines, prev ? prev.end : inSection[0].start, calloutLines));
+		}
+		const block = [`## ${heading}`, "", ...calloutLines];
+		// New chapter: before the first chapter section that starts later in
+		// the book, else after the last callout in the doc.
+		for (let k = 0; k < lines.length; k++) {
+			const hd = headingAt(lines[k]);
+			if (hd?.level !== 2) continue;
+			const end = sectionEnd(k);
+			const first = units.find((u) => u.start > k && u.start < end);
+			if (first && compareKeys(first.key, key) > 0) return finish(spliceBlock(lines, k, block));
+		}
+		if (units.length) return finish(spliceBlock(lines, units[units.length - 1].end, block));
+		return finish(spliceBlock(lines, lines.length, block));
+	}
+
+	const prev = [...units].reverse().find((u) => compareKeys(u.key, key) <= 0);
+	if (prev) return finish(spliceBlock(lines, prev.end, calloutLines));
+	return finish(spliceBlock(lines, units.length ? units[0].start : lines.length, calloutLines));
+}
+
+/** Delete one callout (and its `^block-id`) from a companion doc; drops its
+ *  chapter heading too once nothing is left under it. Returns the doc
+ *  unchanged when the callout can't be found. */
+export function removeCallout(doc: string, saved: SavedHighlight): string {
+	const lines = doc.split("\n");
+	const bounds = findCalloutBounds(lines, saved);
+	if (!bounds) return doc;
+	const unit = scanCallouts(lines).find((u) => u.start === bounds.startIdx);
+	let startIdx = bounds.startIdx;
+	let endIdx = unit ? unit.end : bounds.endIdx;
+	if (lines[endIdx] === "") endIdx++;
+	else if (startIdx > 0 && lines[startIdx - 1] === "") startIdx--;
+	lines.splice(startIdx, endIdx - startIdx);
+
+	// Empty chapter section left behind? Find the heading that owned the
+	// callout and drop it if only blank lines remain before the next heading.
+	let h = Math.min(startIdx, lines.length) - 1;
+	while (h >= 0 && !headingAt(lines[h])) h--;
+	if (h >= 0 && headingAt(lines[h])?.level === 2) {
+		let k = h + 1;
+		while (k < lines.length && lines[k] === "") k++;
+		const next = k < lines.length ? headingAt(lines[k]) : { level: 0, text: "" };
+		if (next && next.level <= 2) lines.splice(h, k - h);
+	}
+	return lines.join("\n");
+}
+
+/** True when a companion doc still has callouts in the ≤ 1.0.11 layout
+ *  (collapsed `> [!mode]- snippet · chapter · ¶P` headers). */
+export function needsCompanionMigration(doc: string): boolean {
+	const lines = doc.split("\n");
+	return scanCallouts(lines).some((u) => {
+		const m = LAYOUT_HEADER_RE.exec(lines[u.start]);
+		return !!m && m[2] !== "";
+	});
+}
+
+/** Rewrite a ≤ 1.0.11 companion doc into the open, chapter-grouped layout.
+ *  Idempotent. Only runs of callouts separated by nothing but blank lines are
+ *  re-sorted, so the reader's own notes keep their position relative to the
+ *  callouts around them. Anchors, quotes, notes, AI turns and block ids are
+ *  carried through byte for byte; only header lines change. */
+export function migrateCompanionDoc(doc: string): string {
+	if (!needsCompanionMigration(doc)) return doc;
+	const trailingNewline = doc.endsWith("\n");
+	const lines = (trailingNewline ? doc.slice(0, -1) : doc).split("\n");
+	const units = scanCallouts(lines);
+
+	type Entry = { unit: CalloutUnit; body: string[]; group: string };
+	const entryFor = (u: CalloutUnit): Entry => {
+		const body = lines.slice(u.start, u.end);
+		const m = LAYOUT_HEADER_RE.exec(body[0]);
+		if (!m || m[2] === "") {
+			// Already new-format: keep the header; group by the chapter heading
+			// above it, if any.
+			let h = u.start - 1;
+			while (h >= 0 && !headingAt(lines[h])) h--;
+			const hd = h >= 0 ? headingAt(lines[h]) : null;
+			return { unit: u, body, group: hd?.level === 2 ? hd.text : "" };
+		}
+		const mode = m[1];
+		const rest = m[3].trim();
+		const quote = lines.slice(u.start + 2, u.bodyEnd)
+			.filter((l) => /^>\s?>/.test(l))
+			.map((l) => l.replace(/^>\s?>\s?/, ""))
+			.join("\n");
+		const snippet = calloutHeader(quote);
+		let remainder: string;
+		if (snippet && rest.startsWith(snippet)) {
+			remainder = rest.slice(snippet.length).replace(/^\s*·\s*/, "");
+		} else {
+			remainder = rest.split(" · ").slice(1).join(" · ");
+		}
+		const parts = remainder ? remainder.split(" · ") : [];
+		let loc = "";
+		if (parts.length && /^(¶\d+|p\.\s?\d+)$/.test(parts[parts.length - 1].trim())) {
+			loc = parts.pop()!.trim();
+		}
+		let group = sectionHeading(parts.join(" · "));
+		const page = /^p\.\s?(\d+)$/.exec(loc);
+		if (!group && page) group = `Page ${page[1]}`;
+		body[0] = `> [!${mode}]${loc ? " " + loc : ""}`;
+		return { unit: u, body, group };
+	};
+
+	// Older builds sometimes labelled part of a chapter with a generic
+	// "Section N" fallback, so one spine item carries two labels. One chapter
+	// per spine item: prefer the most frequent real label.
+	const entries = new Map(units.map((u) => [u, entryFor(u)]));
+	const votes = new Map<number, Map<string, number>>();
+	for (const [u, e] of entries) {
+		const spine = /tmr-anchor[^>]*\bspine:(\d+)/.exec(lines[u.start + 1]);
+		if (!spine || /pdfPage:/.test(lines[u.start + 1]) || !e.group) continue;
+		const tally = votes.get(+spine[1]) ?? new Map<string, number>();
+		tally.set(e.group, (tally.get(e.group) ?? 0) + 1);
+		votes.set(+spine[1], tally);
+	}
+	const generic = (label: string) => /^Section \d+$/.test(label);
+	for (const [u, e] of entries) {
+		const spine = /tmr-anchor[^>]*\bspine:(\d+)/.exec(lines[u.start + 1]);
+		const tally = spine ? votes.get(+spine[1]) : undefined;
+		if (!tally || tally.size < 2) continue;
+		const best = [...tally].sort((a, b) =>
+			Number(generic(a[0])) - Number(generic(b[0])) || b[1] - a[1])[0][0];
+		e.group = best;
+	}
+
+	// Group units into runs: consecutive callouts with only blank lines between.
+	const runs: CalloutUnit[][] = [];
+	for (const u of units) {
+		const run = runs[runs.length - 1];
+		const last = run?.[run.length - 1];
+		if (last && lines.slice(last.end, u.start).every((l) => l.trim() === "")) run.push(u);
+		else runs.push([u]);
+	}
+
+	const out: string[] = [];
+	let cursor = 0;
+	let lastGroup: string | null = null;
+	for (const run of runs) {
+		const runStart = run[0].start;
+		// Existing chapter heading right above the run counts as "already open".
+		let h = runStart - 1;
+		while (h >= cursor && lines[h].trim() === "") h--;
+		const above = h >= cursor ? headingAt(lines[h]) : null;
+		if (above?.level === 2) lastGroup = above.text;
+		else if (h >= cursor && above) lastGroup = null;
+
+		out.push(...lines.slice(cursor, runStart));
+		const sorted = run.map((u) => entries.get(u)!).sort((a, b) => compareKeys(a.unit.key, b.unit.key));
+		for (const e of sorted) {
+			if (e.group && e.group !== lastGroup) {
+				while (out.length && out[out.length - 1] === "") out.pop();
+				if (out.length) out.push("");
+				out.push(`## ${e.group}`, "");
+				lastGroup = e.group;
+			}
+			const body = [...e.body];
+			while (body.length && body[body.length - 1] === "") body.pop();
+			if (out.length && out[out.length - 1] !== "") out.push("");
+			out.push(...body, "");
+		}
+		cursor = run[run.length - 1].end;
+		while (cursor < lines.length && lines[cursor] === "") cursor++;
+	}
+	out.push(...lines.slice(cursor));
+	while (out.length && out[out.length - 1] === "") out.pop();
+	return out.join("\n") + (trailingNewline ? "\n" : "");
 }
 
 // ─── Annotation preview floater ──────────────────────────────────────────────

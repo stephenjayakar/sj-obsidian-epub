@@ -23,12 +23,13 @@ import {
 	appendCallout,
 	applyGlossTheme,
 	buildCallout,
-	calloutHeader,
 	ensureCompanionDoc,
 	getSafeViewport,
 	hitTestHighlightRects,
 	isTextInputFocused,
 	parseSavedHighlights,
+	migrateCompanionDoc,
+	needsCompanionMigration,
 	quickHighlightOn,
 	registerTouchSelectionRaise,
 } from "./gloss";
@@ -878,7 +879,11 @@ export class PdfGlossController extends Component {
 			const file = this.app.vault.getFileByPath(path);
 			if (file) {
 				try {
-					parsed = parseSavedHighlights(await this.app.vault.cachedRead(file));
+					let content = await this.app.vault.cachedRead(file);
+					if (needsCompanionMigration(content)) {
+						content = await this.app.vault.process(file, migrateCompanionDoc);
+					}
+					parsed = parseSavedHighlights(content);
 				} catch (err) {
 					console.error("[ThirdMindReader] PDF companion-doc read failed", err);
 				}
@@ -1026,23 +1031,27 @@ export class PdfGlossController extends Component {
 			const anchor =
 				`<!-- tmr-anchor pdfPage:${pending.page} pdfSel:${selStr} prefix:"${prefix}" -->`;
 
+			// Pages are a PDF's chapters: entries group under `## Page N`.
 			await appendCallout(this.app, doc, buildCallout({
 				modeId,
-				header: calloutHeader(pending.text, alias),
+				header: alias,
 				anchor,
 				quote: pending.text,
 				userText,
 				sourceLink,
-			}));
+			}), `Page ${pending.page}`);
 			new Notice(`${modeId[0].toUpperCase()}${modeId.slice(1)} saved`);
 			// Paint it now rather than waiting on the vault `modify` event, which
 			// is debounced and would leave the new highlight invisible for a beat.
 			await this.reloadHighlights();
 			// AI modes land the reader in the chat surface straight away, then fire
 			// the first exchange into the now-open log so it streams like every
-			// follow-up. Callouts are appended, so the new entry is the last one.
+			// follow-up. Entries are kept in page order, so find the new one by
+			// its anchor rather than assuming it is last.
 			if (GLOSS_AI_MODES.has(modeId) && this.pane) {
-				const idx = this.saved.length - 1;
+				const found = this.saved.findIndex((s) =>
+					s.pdfPage === pending.page && s.pdfSel?.join(",") === selStr);
+				const idx = found === -1 ? this.saved.length - 1 : found;
 				if (!this.pane.isOpen) this.pane.toggle();
 				this.pane.setTab("conversations");
 				this.pane.openConversation(idx);
